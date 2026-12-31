@@ -1,0 +1,415 @@
+"""Exercise the installed rollback verdict without Docker or real user data."""
+
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import Mock
+
+from scripts.qualification.v222_upgrade_rollback import Proof
+
+
+class RollbackReadbackTests(unittest.TestCase):
+    def test_replay_requires_fresh_server_and_exact_unapproved_checkpoint(self):
+        from copy import deepcopy
+
+        from scripts.qualification.v222_upgrade_rollback import ANSWER, CANDIDATE_QUESTION, QUESTION
+
+        messages = [
+            {"type": "human", "content": CANDIDATE_QUESTION},
+            {"type": "ai", "content": ANSWER},
+        ]
+        candidate = {
+            "values": {"messages": messages, "private-key": "private-value"},
+            "next": [],
+            "tasks": [],
+        }
+        saved = {
+            "values": {"messages": messages, "authorization_confirmed": False},
+            "checkpoint": {"thread_id": "candidate", "checkpoint_id": "checkpoint"},
+            "next": [],
+            "tasks": [],
+        }
+        project = "dcrollback123456b"
+        for case in (
+            "ok",
+            "stale",
+            "other-project",
+            "partial",
+            "missing",
+            "approved",
+            "integer",
+            "input-approval",
+            "pending",
+            "wrong-thread",
+            "no-id",
+            "different-id",
+            "message",
+            "values",
+            "restart-failed",
+            "missing-answer",
+        ):
+            with self.subTest(case=case), redirect_stdout(StringIO()):
+                proof = Proof.__new__(Proof)
+                proof.args = Mock(workspace="unscoped")
+                proof.checks = []
+                proof.diagnostics = []
+                proof.candidate_thread = "candidate"
+                proof.candidate_state = deepcopy(candidate)
+                proof.restored_project = project
+                install = proof.restored = Mock()
+                install.env = {
+                    "DECEPTICON_COMPOSE_PROJECT": project,
+                    "DECEPTICON_STACK_NAME": project,
+                }
+                old = f"{project} langgraph true 2026-12-31T01:00:00.000000000Z"
+                new = old.replace("01:00", "02:00")
+                if case == "other-project":
+                    old = old.replace(project, "unknown")
+                install.run.side_effect = [(0, old), (0, ""), (0, old if case == "stale" else new)]
+                install.serve.return_value = (1 if case == "restart-failed" else 0, "")
+                after = deepcopy(saved)
+                if case == "missing":
+                    del after["values"]["authorization_confirmed"]
+                if case == "approved":
+                    after["values"]["authorization_confirmed"] = True
+                if case == "integer":
+                    after["values"]["authorization_confirmed"] = 0
+                if case == "input-approval":
+                    proof.candidate_state["values"]["authorization_confirmed"] = True
+                if case == "pending":
+                    after["tasks"] = [{"name": "private-value"}]
+                if case == "wrong-thread":
+                    after["checkpoint"]["thread_id"] = "other"
+                if case == "no-id":
+                    del after["checkpoint"]["checkpoint_id"]
+                if case == "different-id":
+                    after["checkpoint"]["checkpoint_id"] = "another"
+                if case == "message":
+                    after["values"]["messages"][1]["content"] = "changed"
+                if case == "values":
+                    after["values"]["other"] = "private-value"
+                continued = deepcopy(saved)
+                if case != "missing-answer":
+                    continued["values"]["messages"].extend(
+                        [{"type": "human", "content": QUESTION}, {"type": "ai", "content": ANSWER}]
+                    )
+                install.request.side_effect = [
+                    (201 if case == "partial" else 200, {}),
+                    (200, saved),
+                    (200, after),
+                    (200, [{"assistant_id": "agent", "graph_id": "decepticon"}]),
+                    (200, {}),
+                    (200, continued),
+                ]
+                proof.probe_reverse_state(install)
+                self.assertTrue(proof.checks)
+                self.assertEqual(all(c["passed"] for c in proof.checks), case == "ok")
+                self.assertEqual(
+                    any(c.args[1].endswith("/runs/wait") for c in install.request.call_args_list),
+                    case in {"ok", "missing-answer"},
+                )
+                if case == "input-approval":
+                    install.request.assert_not_called()
+                self.assertNotIn("private-", str(proof.diagnostics) + str(proof.checks))
+
+    def test_assistant_inventory_is_keyed_and_bounded(self):
+        from scripts.qualification.v222_upgrade_rollback import assistant_inventory
+
+        a = {"assistant_id": "private-id", "version": 1, "description": "secret"}
+        b = {"assistant_id": "other", "version": 1}
+        current = dict(a, version=2, description="changed")
+        self.assertEqual(
+            assistant_inventory([a, b], [b, current]),
+            {
+                "available": True,
+                "matched": 2,
+                "missing": 0,
+                "additional": 0,
+                "advanced": 1,
+                "description_changed": 1,
+                "both": 1,
+            },
+        )
+        for bad in (None, [], [a, a], [dict(a, version=True)], [a] * 100):
+            self.assertEqual(assistant_inventory([a], bad), {"available": False})
+
+    def test_rollback_requires_the_original_ordered_conversation(self):
+        expected = [["human", "candidate question"], ["ai", "answer"]]
+        for messages, passed in (
+            ([], False),
+            (expected[:1], False),
+            (expected[::-1], False),
+            ([["human", "other thread"], expected[1]], False),
+            ([["ai", "candidate question"], expected[1]], False),
+            (expected, True),
+        ):
+            with self.subTest(messages=messages):
+                proof = Proof.__new__(Proof)
+                proof.checks = []
+                proof.candidate_thread = "candidate"
+                proof.candidate_conversation = {"status": 200, "messages": expected}
+                proof.candidate_target_fingerprint = {}
+                proof.probe_reverse_state = Mock()
+                install = Mock(home=Path("."))
+                install.serve.return_value = install.run.return_value = (0, "")
+                install.request.side_effect = [
+                    (
+                        200,
+                        {"values": {"messages": [{"type": t, "content": c} for t, c in messages]}},
+                    ),
+                    (200, {"thread_id": "new"}),
+                ]
+                with redirect_stdout(StringIO()):
+                    proof.verify_old(
+                        "rollback-from-backup", install, {"threads": {}, "workspace": {}}
+                    )
+                self.assertEqual(all(check["passed"] for check in proof.checks), passed)
+
+    def test_seed_rejects_missing_history_even_after_successful_run(self):
+        from scripts.qualification.v222_upgrade_rollback import ANSWER, QUESTION
+
+        expected = [{"type": "human", "content": QUESTION}, {"type": "ai", "content": ANSWER}]
+        for messages in ([], expected[:1], expected[::-1], expected):
+            with self.subTest(messages=messages), redirect_stdout(StringIO()):
+                proof = Proof.__new__(Proof)
+                proof.checks = []
+                proof.args = Mock(dataset="conversation")
+                proof.install = Mock(home=Path("/nonexistent"))
+                proof.install.serve.return_value = (0, "")
+                proof.install.request.side_effect = [
+                    (200, [{"graph_id": "decepticon", "assistant_id": "assistant"}]),
+                    (200, {"thread_id": "original"}),
+                    (200, {"answer": ANSWER}),
+                    (200, {"values": {"messages": messages}}),
+                ]
+                if messages == expected:
+                    self.assertIn("original", proof.seed()["threads"])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "exact seeded conversation"):
+                        proof.seed()
+
+    def test_retained_checkpoint_uses_only_stdin_and_exact_receipt(self):
+        import json
+        from unittest.mock import patch
+
+        proof = Proof.__new__(Proof)
+        proof.install = Mock(root=Path("."))
+        proof.install.process_env.return_value = {}
+        proof.install.env = {"POSTGRES_PASSWORD": "test-password"}
+        proof.project = "dcrollback123456"
+        proof.args = Mock(tag="dev")
+        proof.candidate_thread = "synthetic-thread"
+        proof.candidate_state = {
+            "checkpoint": {
+                "thread_id": proof.candidate_thread,
+                "checkpoint_id": "synthetic-id",
+                "checkpoint_ns": "",
+            },
+            "values": {
+                "messages": [{"type": "ai", "content": "private-message"}],
+                "skills_metadata": [{"name": "private-skill"}],
+                "other": "excluded",
+            },
+        }
+        expected = b"retained root checkpoint matches candidate messages and skill metadata\n"
+        for code, out, err, verdict in (
+            (0, expected, b"", "retained chat verified"),
+            (0, expected + b"other", b"", "retained chat verification failed"),
+            (0, expected, b"warning", "retained chat verification failed"),
+            (1, expected, b"private-message", "retained chat verification failed"),
+            (
+                1,
+                b"",
+                b"python_checkpoint_migrate: retained skill metadata differs",
+                "retained skill metadata differs",
+            ),
+        ):
+            with self.subTest(code=code, verdict=verdict), patch("subprocess.run") as run:
+                run.return_value = Mock(returncode=code, stdout=out, stderr=err)
+                self.assertEqual(proof.run_reentry_plan(retained=True), verdict)
+                args = run.call_args.args[0]
+                self.assertIn("--interactive", args)
+                self.assertNotIn("--mount", args)
+                self.assertIn("default_transaction_read_only%3Don", args[-1])
+                for marker in ("private-", "synthetic-", "test-password", "JOURNAL_KEY"):
+                    self.assertNotIn(marker, str(args))
+                payload = json.loads(run.call_args.kwargs["input"])
+                self.assertEqual(
+                    set(payload), {"thread_id", "checkpoint_id", "messages", "skills_metadata"}
+                )
+                self.assertEqual(
+                    payload["skills_metadata"], proof.candidate_state["values"]["skills_metadata"]
+                )
+        proof.candidate_state["checkpoint"]["thread_id"] = "other"
+        with patch("subprocess.run") as run:
+            self.assertEqual(
+                proof.run_reentry_plan(retained=True), "missing candidate checkpoint reference"
+            )
+            run.assert_not_called()
+
+    def test_plan_requires_exact_counts_and_keeps_secrets_out_of_arguments(self):
+        from unittest.mock import patch
+
+        proof = Proof.__new__(Proof)
+        proof.project = "dcrollback123456"
+        proof.restored_project = proof.project + "b"
+        proof.args = Mock(tag="3.0.0-dev")
+        proof.install = Mock(root=Path("."))
+        proof.install.process_env.return_value = {}
+        proof.install.env = dict.fromkeys(
+            [
+                "QUANTUM_ASSISTANT_JOURNAL_KEY_HEX",
+                "QUANTUM_STORE_JOURNAL_KEY_HEX",
+                "QUANTUM_CRON_AUTH_KEY_HEX",
+                "POSTGRES_PASSWORD",
+            ],
+            "synthetic-private-value",
+        )
+        expected = (
+            b"re-entry plan: 1 independent new thread(s), 0 terminal run(s); no re-entry writes"
+        )
+        complete = b"preserve 11 re-registered system version(s) separately\n" + expected
+        separate = (
+            b"keep 18 target description version(s) separately; no shared current selection\n"
+            + complete
+        )
+        for workspace, output, error, passed in (
+            ("unscoped", separate, b"", True),
+            ("unscoped", complete, b"", False),
+            ("unscoped", separate.replace(b"18 target", b"17 target"), b"", False),
+            ("unscoped", separate, b"warning", False),
+            ("legacy", separate, b"", False),
+            ("unknown", complete, b"", False),
+        ):
+            proof.args.workspace = workspace
+            with self.subTest(workspace=workspace, passed=passed), patch("subprocess.run") as run:
+                run.return_value = Mock(returncode=0, stdout=output, stderr=error)
+                self.assertEqual(
+                    proof.run_reentry_plan() == "registration history identified", passed
+                )
+        proof.args.workspace = "legacy"
+        recovered = b"temporary copy passed preflight with 1 baseline counter(s); no source or target writes\n"
+        for code, output, error, passed in (
+            (0, recovered, b"", True),
+            (1, recovered, b"synthetic-private-value", False),
+            (0, recovered, b"unexpected", False),
+            (0, recovered.replace(b"1 baseline", b"2 baseline"), b"", False),
+            (0, complete, b"", False),
+        ):
+            with self.subTest(code=code, passed=passed), patch("subprocess.run") as run:
+                run.return_value = Mock(returncode=code, stdout=output, stderr=error)
+                result = proof.run_reentry_plan(recovery=True)
+                self.assertEqual(result == "temporary counter recovery verified", passed)
+                self.assertNotIn("synthetic-private-value", result)
+                args = run.call_args.args[0]
+                self.assertNotIn("synthetic-private-value", str(args))
+                self.assertIn("check-retry-recovery /baseline /source", args[-1])
+                self.assertIn("default_transaction_read_only%3Don", args[-1])
+                self.assertEqual(sum(item.endswith(",readonly") for item in args), 2)
+        collision = "new SOURCE thread collides with target data"
+        prefix = b"python_checkpoint_migrate: SOURCE changed outside independent threads: "
+        summary = b"assistants=2/2/1[updated_at,versions] items=0/0/0[] crons=0/0/0[]"
+        target = b"target assistants=21/21/1[history_length,recursion_limit,updated_at,version,versions] versions added=1 missing=0 modified=0; preserve both histories and review changes before re-entry"
+        helper = b"python_checkpoint_migrate: "
+        for code, output, error, verdict in (
+            (1, b"", helper + target, target.decode()),
+            (
+                1,
+                b"",
+                helper + target.replace(b"added=1", b"added=12345678901"),
+                "invalid target diagnostic",
+            ),
+            (
+                1,
+                b"",
+                helper + target.replace(b"recursion_limit", b"private"),
+                "invalid target diagnostic",
+            ),
+            (
+                1,
+                b"",
+                helper + b"cannot read target assistant versions",
+                "cannot read target assistant versions",
+            ),
+            (1, b"", prefix + summary + b"\n", summary.decode()),
+            (
+                1,
+                b"",
+                prefix + summary.replace(b"versions", b"secret"),
+                "invalid collection diagnostic",
+            ),
+            (0, complete, b"", "registration history identified"),
+            (0, complete.replace(b"11 re-", b"10 re-"), b"", "unexpected plan"),
+            (0, expected, b"", "unexpected plan"),
+            (0, complete.replace(b"1 independent", b"2 independent"), b"", "unexpected plan"),
+            (0, b"", b"", "unexpected plan"),
+            (1, expected, b"synthetic-private-value", "unclassified planner failure (exit 1)"),
+            (1, b"", f"python_checkpoint_migrate: {collision}".encode(), collision),
+        ):
+            with self.subTest(verdict=verdict), patch("subprocess.run") as run:
+                run.return_value = Mock(returncode=code, stdout=output, stderr=error)
+                self.assertEqual(proof.run_reentry_plan(), verdict)
+                args = run.call_args.args[0]
+                self.assertNotIn("synthetic-private-value", str(args))
+                self.assertIn(
+                    "type=volume,src=dcrollback123456b_langgraph_data,dst=/baseline,readonly", args
+                )
+                self.assertIn(
+                    "type=volume,src=dcrollback123456_langgraph_data,dst=/source,readonly", args
+                )
+                self.assertIn("default_transaction_read_only%3Don", args[-1])
+
+    def test_planner_diagnostics_never_repeat_input(self):
+        prefix = b"python_checkpoint_migrate: "
+        for message, category in (
+            (
+                b"decode failed: /tmp/secret: unsupported pickle reduce secret",
+                "unsupported pickle reduce",
+            ),
+            (b"1 unsupported thread(s) (secret: unsupported key secret)", "unsupported key"),
+            (b"secret", "unmapped helper error"),
+        ):
+            self.assertEqual(
+                Proof.planner_failure(prefix + message, 1), f"planner refused: {category}"
+            )
+
+    def test_post_rollback_catalog_binds_current_hashes_without_replacing_seed(self):
+        import json
+        from unittest.mock import patch
+
+        from scripts.qualification.v222_upgrade_rollback import SOURCE_FILES
+
+        proof = Proof.__new__(Proof)
+        proof.checks = []
+        proof.diagnostics = []
+        proof.args = Mock(tag="3.0.0-dev")
+        proof.project = "dcrollback123456"
+        proof.run_catalog_summary = {"run_count": 1}
+        hashes = dict.fromkeys(SOURCE_FILES, "f" * 64)
+        catalog = {
+            "format": "decepticon-v2.2.2-run-inventory-v1",
+            "source_files": [{"name": key, "sha256": value} for key, value in hashes.items()],
+            "counter_rows": [{"present_in_runs": False}],
+            "run_rows": [],
+            "non_json_shapes": ["secret"],
+        }
+        with patch("subprocess.run") as run, redirect_stdout(StringIO()):
+            run.return_value = Mock(returncode=0, stdout=json.dumps(catalog))
+            proof.catalog_source_runs("reentry-plan", hashes)
+            self.assertTrue(all(c["passed"] for c in proof.checks))
+            self.assertEqual(proof.diagnostics[0]["orphan_retry_counter_count"], 1)
+            self.assertNotIn("secret", repr(proof.diagnostics))
+            self.assertEqual(proof.run_catalog_summary, {"run_count": 1})
+            proof.catalog_source_runs("reentry-plan", {})
+            self.assertFalse(proof.checks[-1]["passed"])
+            self.assertEqual(len(proof.diagnostics), 1)
+
+    def test_decoder_diagnostic_only_names_a_known_source_file(self):
+        self.assertEqual(
+            Proof.planner_failure(
+                b"python_checkpoint_migrate: decode failed: /private/.langgraph_ops.pckl: mutable pickle alias changed after reference",
+                1,
+            ),
+            "planner refused: mutable pickle alias changed after reference (.langgraph_ops.pckl)",
+        )
